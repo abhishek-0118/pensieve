@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ..indexer.bm25_index import BM25Index
 from ..indexer.graph import CodeGraph
+from ..intent import QueryIntent, classify_intent, intent_top_k
+from ..policy import RetrievalPolicy
+from ..retrieval_metrics import log_retrieval_event
 from ..store.database import Database
 from ..store.models import ChunkSearchResult
-from .ranker import pack_within_budget, reciprocal_rank_fusion
+from .ranker import apply_path_penalties, pack_within_budget, reciprocal_rank_fusion
+from .search_outcome import SearchOutcome
 
 
 class QueryEngine:
@@ -16,13 +22,74 @@ class QueryEngine:
         self._graph = graph
 
     def search(
-        self, query: str, max_tokens: int = 4000, top_k: int = 20,
-    ) -> list[ChunkSearchResult]:
-        bm25_results = self._search_bm25(query, top_k)
-        symbol_results = self._search_symbols(query, top_k)
-        graph_results = self._expand_graph(bm25_results + symbol_results, top_k)
-        fused = reciprocal_rank_fusion([bm25_results, symbol_results, graph_results])
-        return pack_within_budget(fused, max_tokens)
+        self,
+        query: str,
+        max_tokens: int | None = None,
+        top_k: int | None = None,
+        policy: RetrievalPolicy | None = None,
+        intent_override: QueryIntent | None = None,
+        exclude_chunk_ids: set[int] | None = None,
+        exclude_seen: bool = True,
+        skip_metrics: bool = False,
+        workspace_key: str | None = None,
+    ) -> SearchOutcome:
+        pol = policy or RetrievalPolicy()
+        budget = max_tokens if max_tokens is not None else pol.default_max_tokens
+        tk = top_k if top_k is not None else pol.top_k
+        intent = intent_override or classify_intent(query)
+        effective_k = intent_top_k(intent, tk)
+
+        bm25_results = self._search_bm25(query, effective_k)
+        symbol_results = self._search_symbols(query, effective_k)
+        graph_results = self._expand_graph(
+            bm25_results + symbol_results, effective_k, pol.graph_expansion_depth,
+        )
+        fused = reciprocal_rank_fusion(
+            [bm25_results, symbol_results, graph_results], k=pol.rrf_k,
+        )
+        fused = apply_path_penalties(fused, pol)
+
+        excl = exclude_chunk_ids or set()
+        repeated_in_index = 0
+        annotated: list[ChunkSearchResult] = []
+        for r in fused:
+            cid = r.chunk.id
+            is_new = cid is None or cid not in excl
+            if not is_new:
+                repeated_in_index += 1
+            annotated.append(replace(r, is_new=is_new))
+
+        if exclude_seen:
+            candidates = [r for r in annotated if r.is_new]
+        else:
+            candidates = annotated
+
+        skipped_seen = repeated_in_index if exclude_seen else 0
+        packed = pack_within_budget(candidates, budget)
+        new_count = sum(1 for r in packed if r.is_new)
+        total_tok = sum(r.chunk.token_count for r in packed)
+
+        if pol.metrics_log_enabled and not skip_metrics:
+            log_retrieval_event(
+                query_len=len(query),
+                intent=intent.value,
+                chunk_count=len(packed),
+                token_estimate=total_tok,
+                workspace=workspace_key,
+                extra={
+                    "skipped_seen": skipped_seen,
+                    "effective_k": effective_k,
+                },
+            )
+
+        return SearchOutcome(
+            results=packed,
+            intent=intent.value,
+            skipped_seen_count=skipped_seen,
+            new_chunk_count=new_count,
+            repeated_in_index_count=repeated_in_index,
+            total_tokens=total_tok,
+        )
 
     def find_symbol(self, name: str) -> list[ChunkSearchResult]:
         symbols = self._db.find_symbols_by_name(name)
@@ -124,6 +191,7 @@ class QueryEngine:
 
     def _expand_graph(
         self, seed_results: list[ChunkSearchResult], top_k: int,
+        max_depth: int = 1,
     ) -> list[ChunkSearchResult]:
         seed_names: set[str] = set()
         for r in seed_results:
@@ -133,7 +201,7 @@ class QueryEngine:
         expanded_ids: set[int] = set()
         for name in seed_names:
             for sid in self._graph.find_symbol_ids_by_name(name):
-                for neighbor in self._graph.get_neighbors(sid, max_depth=1):
+                for neighbor in self._graph.get_neighbors(sid, max_depth=max_depth):
                     expanded_ids.add(neighbor.symbol_id)
 
         results: list[ChunkSearchResult] = []

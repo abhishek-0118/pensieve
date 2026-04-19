@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+from .policy import RetrievalPolicy
 
 PENSIEVE_DIR = ".pensieve"
 CONFIG_FILE = "config.json"
 DB_FILE = "index.db"
+MEMORY_DB_FILE = "memory.db"
 
 DEFAULT_IGNORE_DIRS = {
     ".git", ".hg", ".svn",
@@ -71,6 +74,10 @@ class WorkspaceConfig:
     def db_path(self) -> Path:
         return self.pensieve_dir / DB_FILE
 
+    @property
+    def memory_db_path(self) -> Path:
+        return self.pensieve_dir / MEMORY_DB_FILE
+
     def ensure_dirs(self) -> None:
         self.pensieve_dir.mkdir(parents=True, exist_ok=True)
 
@@ -80,12 +87,14 @@ class PensieveConfig:
     workspaces: list[WorkspaceConfig] = field(default_factory=list)
     token_budget: int = 4000
     max_chunk_lines: int = 80
+    retrieval_policy: RetrievalPolicy = field(default_factory=RetrievalPolicy)
 
     def save(self, path: Path) -> None:
         data = {
             "workspaces": [{"path": w.path} for w in self.workspaces],
-            "token_budget": self.token_budget,
+            "token_budget": self.retrieval_policy.default_max_tokens,
             "max_chunk_lines": self.max_chunk_lines,
+            "retrieval_policy": self.retrieval_policy.to_dict(),
         }
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2))
@@ -96,10 +105,17 @@ class PensieveConfig:
             return cls()
         data = json.loads(path.read_text())
         workspaces = [WorkspaceConfig(path=w["path"]) for w in data.get("workspaces", [])]
+        rp = RetrievalPolicy.from_dict(data.get("retrieval_policy"))
+        tb = data.get("token_budget", 4000)
+        if not data.get("retrieval_policy"):
+            rp = replace(rp, default_max_tokens=int(tb))
+        else:
+            tb = rp.default_max_tokens
         return cls(
             workspaces=workspaces,
-            token_budget=data.get("token_budget", 4000),
+            token_budget=int(tb),
             max_chunk_lines=data.get("max_chunk_lines", 80),
+            retrieval_policy=rp,
         )
 
     @classmethod
@@ -107,11 +123,24 @@ class PensieveConfig:
         raw = os.environ.get("PENSIEVE_WORKSPACES", "")
         paths = [p.strip() for p in raw.split(",") if p.strip()]
         workspaces = [WorkspaceConfig(path=p) for p in paths]
+        rp = RetrievalPolicy.from_dict(_env_retrieval_policy_dict())
+        tb = os.environ.get("PENSIEVE_TOKEN_BUDGET")
+        if tb is not None:
+            rp = replace(rp, default_max_tokens=int(tb))
         return cls(
             workspaces=workspaces,
-            token_budget=int(os.environ.get("PENSIEVE_TOKEN_BUDGET", "4000")),
+            token_budget=rp.default_max_tokens,
             max_chunk_lines=int(os.environ.get("PENSIEVE_MAX_CHUNK_LINES", "80")),
+            retrieval_policy=rp,
         )
+
+
+def _env_retrieval_policy_dict() -> dict | None:
+    raw = os.environ.get("PENSIEVE_RETRIEVAL_POLICY_JSON", "")
+    if not raw.strip():
+        return None
+    import json
+    return json.loads(raw)
 
 
 def get_global_config_path() -> Path:

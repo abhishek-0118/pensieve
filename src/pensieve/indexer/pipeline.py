@@ -57,6 +57,7 @@ class IndexPipeline:
 
         self._rebuild_bm25()
         self.graph.build_from_db(self.db)
+        self._bump_index_epoch()
 
         elapsed = time.time() - start
         stats["elapsed_seconds"] = round(elapsed, 2)
@@ -71,6 +72,7 @@ class IndexPipeline:
             if result:
                 self._rebuild_bm25()
                 self.graph.build_from_db(self.db)
+                self._bump_index_epoch()
             return result
         except Exception:
             logger.exception("Error indexing %s", file_path)
@@ -85,7 +87,60 @@ class IndexPipeline:
             self.db.delete_file(file_rec.id)
             self._rebuild_bm25()
             self.graph.build_from_db(self.db)
+            self._bump_index_epoch()
             logger.info("Removed %s from index", rel_path)
+
+    def index_paths_batch(self, paths: list[Path]) -> dict:
+        """Index many paths with a single BM25/graph rebuild."""
+        stats = {"indexed": 0, "skipped": 0, "errors": 0}
+        for file_path in paths:
+            try:
+                if not file_path.is_file():
+                    continue
+                if file_path.suffix not in SUPPORTED_EXTENSIONS or should_ignore_path(
+                    file_path, self.workspace,
+                ):
+                    continue
+                result = self._index_file(file_path)
+                if result:
+                    stats["indexed"] += 1
+                else:
+                    stats["skipped"] += 1
+            except Exception:
+                logger.exception("Error indexing %s", file_path)
+                stats["errors"] += 1
+        if stats["indexed"] or stats["errors"]:
+            self._rebuild_bm25()
+            self.graph.build_from_db(self.db)
+            self._bump_index_epoch()
+        return stats
+
+    def sync_git(self) -> dict:
+        """Re-index files changed between stored last_git_head and current HEAD."""
+        from ..git_ops import git_diff_name_only, git_head
+
+        root = self.workspace.root
+        new = git_head(root)
+        if not new:
+            return {"ok": False, "error": "not a git repository or git failed"}
+
+        old = self.db.get_meta("last_git_head")
+        if old is None:
+            out = self.full_index()
+            self.db.set_meta("last_git_head", new)
+            return {"ok": True, "mode": "initial_full", **out}
+
+        if old == new:
+            return {"ok": True, "mode": "noop", "message": "HEAD unchanged"}
+
+        paths = git_diff_name_only(root, old, new)
+        st = self.index_paths_batch(paths)
+        self.db.set_meta("last_git_head", new)
+        self.prune()
+        return {"ok": True, "mode": "git_diff", "diff_paths": len(paths), **st}
+
+    def _bump_index_epoch(self) -> None:
+        self.db.set_meta("index_epoch", str(time.time()))
 
     def _index_file(self, file_path: Path) -> dict | None:
         rel_path = str(file_path.relative_to(self.workspace.root))
@@ -162,6 +217,7 @@ class IndexPipeline:
         if count > 0:
             self._rebuild_bm25()
             self.graph.build_from_db(self.db)
+            self._bump_index_epoch()
         return count
 
     def _prune_deleted_files(self) -> int:

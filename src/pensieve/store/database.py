@@ -103,6 +103,24 @@ class Database:
     def close(self) -> None:
         self._conn.close()
 
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    # -- Meta (key-value, arbitrary workspace-level keys) --
+
+    def get_meta(self, key: str) -> str | None:
+        cur = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,))
+        row = cur.fetchone()
+        return row[0] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self.transaction() as cur:
+            cur.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+
     # -- Files --
 
     def upsert_file(self, f: FileRecord) -> int:

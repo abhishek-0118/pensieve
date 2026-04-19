@@ -77,6 +77,7 @@ class ChunkSearchResult:
     workspace: str
     score: float = 0.0
     match_source: str = ""
+    is_new: bool = True
 
     @property
     def display(self) -> str:

@@ -16,6 +16,7 @@ from .config import (
     get_global_config_path,
     load_global_config,
 )
+from .memory_store import MemoryStore
 from .indexer.bm25_index import BM25Index
 from .indexer.graph import CodeGraph
 from .indexer.pipeline import IndexPipeline
@@ -74,7 +75,12 @@ def init(path):
 
 @main.command()
 @click.option("--workspace", "-w", default=None, help="Workspace to re-index.")
-def index(workspace):
+@click.option(
+    "--git-aware",
+    is_flag=True,
+    help="Only re-index files changed since last recorded git HEAD (requires git).",
+)
+def index(workspace, git_aware):
     """Re-index all configured workspaces (or a specific one)."""
     config = load_global_config()
     if not config.workspaces:
@@ -85,12 +91,19 @@ def index(workspace):
             continue
         click.echo("Re-indexing " + str(ws.root) + "...")
         db, bm25, graph, pipeline = _build_pipeline(ws, config.max_chunk_lines)
-        stats = pipeline.full_index()
-        msg = "  {} files, {} symbols, {} chunks in {}s".format(
-            stats["files"], stats["symbols"], stats["chunks"], stats["elapsed_seconds"])
-        if stats.get("pruned"):
-            msg += " ({} deleted files pruned)".format(stats["pruned"])
-        click.echo(msg)
+        if git_aware:
+            stats = pipeline.sync_git()
+            if not stats.get("ok"):
+                click.echo("  git-aware index failed: " + str(stats.get("error", stats)), err=True)
+            else:
+                click.echo("  mode=" + str(stats.get("mode")) + " " + json.dumps(stats, default=str))
+        else:
+            stats = pipeline.full_index()
+            msg = "  {} files, {} symbols, {} chunks in {}s".format(
+                stats["files"], stats["symbols"], stats["chunks"], stats["elapsed_seconds"])
+            if stats.get("pruned"):
+                msg += " ({} deleted files pruned)".format(stats["pruned"])
+            click.echo(msg)
         db.close()
 
 
@@ -194,8 +207,14 @@ def query_cmd(query_text, max_tokens, workspace):
             [c.content for c in chunks])
         graph.build_from_db(db)
         engine = QueryEngine(db, bm25, graph)
-        results = engine.search(query_text, max_tokens=max_tokens)
-        all_results.extend(results)
+        outcome = engine.search(
+            query_text,
+            max_tokens=max_tokens,
+            policy=config.retrieval_policy,
+            exclude_seen=False,
+            workspace_key=str(ws.root),
+        )
+        all_results.extend(outcome.results)
         db.close()
 
     if not all_results:
@@ -239,3 +258,35 @@ def status():
                 languages[lang] = languages.get(lang, 0) + 1
             click.echo("  Languages: " + json.dumps(languages))
         db.close()
+
+
+@main.group()
+def memory():
+    """Manage durable workspace memory (.pensieve/memory.db)."""
+
+
+@memory.command("clear")
+@click.option(
+    "--workspace",
+    "-w",
+    default=None,
+    help="Only clear memory for this workspace path (substring match).",
+)
+def memory_clear(workspace):
+    """Remove all stored memory rows (LLM facts and retrieval penalties)."""
+    config = load_global_config()
+    if not config.workspaces:
+        click.echo("No workspaces configured.", err=True)
+        sys.exit(1)
+    cleared_any = False
+    for ws in config.workspaces:
+        if workspace and workspace not in str(ws.root):
+            continue
+        cleared_any = True
+        store = MemoryStore(ws.memory_db_path)
+        n = store.delete_all(str(ws.root))
+        store.close()
+        click.echo("Cleared {} row(s) for {}".format(n, ws.root))
+    if workspace and not cleared_any:
+        click.echo("No workspace matched: " + workspace, err=True)
+        sys.exit(1)

@@ -1,35 +1,76 @@
 # Pensieve
 
-Local code intelligence server that pre-indexes your codebases using BM25 text search, tree-sitter AST parsing, and dependency graphs. Exposes the index as an MCP server so Cursor (or any MCP-compatible client) queries only the relevant context instead of re-indexing the entire workspace every session.
+Local code intelligence server that pre-indexes your codebases using BM25 text search, tree-sitter AST parsing, and dependency graphs. Exposes the index as an MCP server so Cursor (or any MCP-compatible client) queries only the relevant context instead of sending the entire workspace on every request.
 
 ## Quick Start
 
 ```bash
-# Install
+# Install (from repo root)
 cd pensieve
 uv sync
 
-# Index a workspace
+# Register a project and build the index (one-time per repo)
 uv run pensieve init /path/to/your/codebase
 
-# Start the MCP server (for Cursor)
+# Optional: keep the index fresh while you edit
+uv run pensieve watch
+
+# MCP server (used by Cursor; usually started by the IDE, not manually)
 uv run pensieve serve
+```
+
+### Typical workflow for you
+
+1. **In the repo you care about**, run `uv run pensieve init .` (or pass an absolute path). This adds the workspace to `~/.config/pensieve/config.json` and writes the SQLite index under `<repo>/.pensieve/index.db`.
+2. **Point Cursor at Pensieve** via MCP (see below). Set `PENSIEVE_WORKSPACES` to that repo path if you do not rely on the global config alone.
+3. **Ask questions in chat** as usual. The model should use Pensieve tools (`search_code`, `find_symbol`, etc.) to pull **ranked, budgeted** chunks instead of scanning whole trees.
+4. **After large git operations** (e.g. revert/checkout) without `watch` running, run `uv run pensieve index --git-aware` or a normal `uv run pensieve index` to refresh.
+
+Terminal checks without Cursor:
+
+```bash
+uv run pensieve status
+uv run pensieve query "your keywords" --max-tokens 2000
+# Limit to one registered workspace when you have several:
+uv run pensieve query "auth flow" -w /path/to/repo --max-tokens 1500
 ```
 
 ## CLI Commands
 
 | Command | Description |
 |---------|-------------|
-| `pensieve init <path>` | Initialize and index a workspace |
+| `pensieve init <path>` | Add workspace to global config and run a full index |
 | `pensieve index` | Re-index all configured workspaces |
-| `pensieve watch` | Watch for file changes and incrementally re-index |
-| `pensieve serve` | Start the MCP server (stdio transport) |
-| `pensieve query "<text>"` | Search the index from the terminal |
-| `pensieve status` | Show index health and stats |
+| `pensieve index --git-aware` | Re-index only files changed since the last recorded `git` HEAD (see Git-aware indexing) |
+| `pensieve index -w <path>` | Re-index workspaces whose path contains the string |
+| `pensieve watch` | Watch the filesystem and incrementally re-index |
+| `pensieve prune` | Drop index rows for files deleted on disk |
+| `pensieve serve` | Start the MCP server (stdio; for Cursor integration) |
+| `pensieve query "<text>"` | Search the index from the terminal (`-w` / `--workspace` to narrow) |
+| `pensieve status` | Index stats per configured workspace |
+| `pensieve memory clear` | Delete persisted workspace memory (`-w` to match one workspace) |
+
+## Configuration
+
+Global config: `~/.config/pensieve/config.json`.
+
+- **`token_budget`** — default token budget for retrieval (also exposed as `retrieval_policy.default_max_tokens`).
+- **`retrieval_policy`** — tunable knobs: `top_k`, `rrf_k`, graph depths, `planner_model`, `path_penalty_globs`, `metrics_log_enabled`, etc.
+
+Environment (optional overrides):
+
+| Variable | Purpose |
+|----------|---------|
+| `PENSIEVE_WORKSPACES` | Comma-separated workspace roots (MCP often sets this) |
+| `PENSIEVE_TOKEN_BUDGET` | Default max tokens for search results |
+| `PENSIEVE_MAX_CHUNK_LINES` | Chunk size when indexing |
+| `PENSIEVE_RETRIEVAL_POLICY_JSON` | JSON object merged into `RetrievalPolicy` |
+| `PENSIEVE_PLANNER_OPENAI_API_KEY` | If set, `plan_retrieval` can call OpenAI for a structured plan |
+| `PENSIEVE_PLANNER_MODEL` | Model id for the planner (default `gpt-4o-mini`) |
 
 ## Cursor Integration
 
-Add to `~/.cursor/mcp.json`:
+Add to `~/.cursor/mcp.json` (adjust paths):
 
 ```json
 {
@@ -45,15 +86,31 @@ Add to `~/.cursor/mcp.json`:
 }
 ```
 
+If `PENSIEVE_WORKSPACES` is empty, the server loads workspaces from the global config file (after you have run `pensieve init` at least once). Restart Cursor after changing MCP config.
+
 ## MCP Tools
 
 | Tool | Purpose |
 |------|---------|
-| `search_code` | Keyword/natural-language search, returns ranked chunks within a token budget |
-| `find_symbol` | Lookup a function/class/variable by name — definition + usages |
-| `get_dependencies` | Dependency subgraph for a symbol (callers, callees, imports) |
-| `get_file_summary` | Structural summary of a file without full content |
-| `index_status` | Index stats: file count, symbol count, staleness |
+| `search_code` | BM25 + symbol + graph fusion; optional **`session_id`** + **`exclude_seen`** to avoid resending the same chunks in one MCP process (saves tokens). First line of the reply is JSON metadata (`intent`, counts, token estimates). Use **`max_tokens=0`** to apply the policy default. |
+| `plan_retrieval` | Returns a small JSON plan (sub-queries, token ceiling). Heuristic by default; optional OpenAI when `PENSIEVE_PLANNER_OPENAI_API_KEY` is set. |
+| `find_symbol` | Look up a function/class/variable by name |
+| `get_dependencies` | Dependency neighborhood for a symbol |
+| `get_file_summary` | Structural summary of a file (symbols, no full file body) |
+| `index_status` | Stats; includes `index_epoch` and `last_git_head` when present |
+| `memory_get` / `memory_set` / `memory_list` | Durable **local** workspace memory in `<repo>/.pensieve/memory.db` |
+| `retrieval_feedback` | Register comma-separated path **globs** to down-rank noisy paths in future searches |
+
+### Session and memory (cost-focused)
+
+- Reuse the same **`session_id`** string across `search_code` calls in a thread so previously returned chunks can be skipped when **`exclude_seen`** is true.
+- Use **`memory_set`** for stable facts (conventions, API bases) and **`retrieval_feedback`** when certain paths are consistently unhelpful.
+
+## Git-aware indexing
+
+Pensieve stores **`last_git_head`** in the index metadata. After you run `pensieve index --git-aware`, only files that differ between the previous recorded commit and the current `HEAD` are re-indexed (plus prune). First run with no stored head performs a full index and records `HEAD`.
+
+Use this when batch git operations might bypass the file watcher (e.g. `git revert` / `checkout` without `watch` running).
 
 ## Measuring Token Savings
 
@@ -123,8 +180,9 @@ For both sessions, keep the workspace identical and begin from a fresh chat.
 
 ```text
 Use the pensieve MCP tools (search_code, find_symbol, get_dependencies,
-get_file_summary) to understand the codebase before making changes.
-Prefer searching over reading entire files.
+get_file_summary, plan_retrieval when the task is broad) to understand the codebase
+before making changes. Prefer searching over reading entire files. Reuse a stable
+session_id on search_code when iterating so duplicate chunks are skipped.
 ```
 
 5. Send the benchmark prompt in both sessions.
@@ -193,6 +251,9 @@ uv run pensieve status
 # Re-index after code changes
 uv run pensieve index
 
+# Re-index only what git changed since last recorded HEAD
+uv run pensieve index --git-aware
+
 # Preview search results for a complex query
 uv run pensieve query "report generation trigger pastValue investigation" --max-tokens 2000
 
@@ -203,8 +264,9 @@ uv run pensieve watch
 ## How It Works
 
 1. **Tree-sitter** parses source files into ASTs, extracting functions, classes, imports, and exports as discrete symbols.
-2. Symbols are chunked at semantic boundaries (not arbitrary line windows) and stored in **SQLite**.
+2. Symbols are chunked at semantic boundaries (not arbitrary line windows) and stored in **SQLite** under `<workspace>/.pensieve/index.db`.
 3. A **BM25** index is built over the chunks for fast keyword retrieval.
-4. A **code graph** (networkx) tracks relationships — who calls whom, who imports what.
-5. The **query engine** fuses BM25 scores, symbol-name matches, and graph proximity via reciprocal rank fusion, then packs results within a configurable token budget.
-6. The **MCP server** exposes these capabilities over stdio so Cursor's LLM gets only the relevant context.
+4. A **code graph** (NetworkX) tracks relationships — who calls whom, who imports what.
+5. The **query engine** classifies a **heuristic intent**, fuses BM25 scores, symbol-name matches, and graph proximity via reciprocal rank fusion (configurable `rrf_k`), applies optional **path penalties**, then packs results within a token budget. **Retrieval metrics** can be logged locally for analysis.
+6. The **MCP server** reloads BM25/graph when the index database file changes on disk (e.g. another terminal ran `index` or `watch`), so long-lived `serve` processes stay fresh.
+7. Optional **workspace memory** and **session-scoped chunk tracking** reduce repeated context in agent loops.

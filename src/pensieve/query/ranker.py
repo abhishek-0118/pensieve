@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import fnmatch
+
+from ..policy import RetrievalPolicy
 from ..store.models import ChunkSearchResult
 
 
@@ -31,8 +34,37 @@ def reciprocal_rank_fusion(
         fused.append(ChunkSearchResult(
             chunk=r.chunk, file_path=r.file_path,
             workspace=r.workspace, score=rrf_score,
-            match_source=r.match_source))
+            match_source=r.match_source, is_new=r.is_new))
     return fused
+
+
+def apply_path_penalties(
+    results: list[ChunkSearchResult],
+    policy: RetrievalPolicy,
+) -> list[ChunkSearchResult]:
+    """Down-rank chunks whose paths match penalty globs."""
+    if not policy.path_penalty_globs:
+        return results
+    mult = policy.path_penalty_multiplier
+    out: list[ChunkSearchResult] = []
+    for r in results:
+        penalized = r
+        for pattern in policy.path_penalty_globs:
+            if fnmatch.fnmatch(r.file_path, pattern) or fnmatch.fnmatch(
+                r.file_path.replace("\\", "/"), pattern
+            ):
+                penalized = ChunkSearchResult(
+                    chunk=r.chunk,
+                    file_path=r.file_path,
+                    workspace=r.workspace,
+                    score=r.score * mult,
+                    match_source=r.match_source,
+                    is_new=r.is_new,
+                )
+                break
+        out.append(penalized)
+    out.sort(key=lambda x: x.score, reverse=True)
+    return out
 
 
 def pack_within_budget(
